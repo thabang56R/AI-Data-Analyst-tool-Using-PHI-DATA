@@ -1,0 +1,422 @@
+# https://7a0f083e4717a0554a.gradio.live
+
+GROQ_API_KEY = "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"
+PINECONE_API_KEY = "pcsk_2ks6jw_Qjgd3T6fED4pSqsBUh3ieuR8oPQYhqbrgzAwJT5K1Xb7rd3XuX1iYcvFZVzJgxY"
+
+import os
+import tempfile
+import pandas as pd
+import numpy as np
+import gradio as gr
+from PyPDF2 import PdfReader
+from phi.agent import Agent
+from phi.model.groq import Groq
+from phi.tools import tool
+from phi.workflow import RunResponse
+from pinecone import Pinecone, ServerlessSpec
+from sentence_transformers import SentenceTransformer
+
+os.environ['GROQ_API_KEY'] = GROQ_API_KEY
+os.environ['PINECONE_API_KEY'] = PINECONE_API_KEY
+
+# Initialize Pinecone
+pc = Pinecone(api_key=PINECONE_API_KEY)
+index_name = "data-insights"
+
+if index_name not in pc.list_indexes().names():
+    pc.create_index(
+        name=index_name,
+        dimension=384,
+        metric="cosine",
+        spec=ServerlessSpec(cloud="aws", region="us-east-1")
+    )
+
+index = pc.Index(index_name)
+embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
+
+# ══════════════════════════════════════════════════════════════════
+# TOOLS
+# ══════════════════════════════════════════════════════════════════
+
+@tool
+def get_dataset_info(filepath: str) -> str:
+    """Get dataset structure, columns, data types, and missing values."""
+    try:
+        df = pd.read_csv(filepath) if filepath.endswith(".csv") else pd.read_excel(filepath)
+        return f"""Dataset Info:
+- Shape: {df.shape[0]} rows × {df.shape[1]} columns
+- Columns: {list(df.columns)}
+- Data Types: {df.dtypes.to_dict()}
+- Missing Values: {df.isnull().sum().to_dict()}
+- Numerical: {list(df.select_dtypes(include=['number']).columns)}
+- Categorical: {list(df.select_dtypes(include=['object']).columns)}"""
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+@tool
+def get_statistical_summary(filepath: str) -> str:
+    """Get comprehensive statistical summary for all columns."""
+    try:
+        df = pd.read_csv(filepath) if filepath.endswith(".csv") else pd.read_excel(filepath)
+
+        num_summary = df.describe().to_string()
+
+        cat_cols = df.select_dtypes(include=['object']).columns
+        cat_summary = "\nCategorical Summary:\n"
+        for col in cat_cols:
+            cat_summary += f"\n{col}: {df[col].nunique()} unique | "
+            cat_summary += f"Most common: {df[col].mode()[0] if len(df[col].mode()) > 0 else 'N/A'} | "
+            cat_summary += f"Top 3: {df[col].value_counts().head(3).to_dict()}\n"
+
+        return f"Numerical:\n{num_summary}\n{cat_summary}"
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+@tool
+def get_sample_data(filepath: str, n_rows: int = 10) -> str:
+    """Get sample rows to understand actual data values."""
+    try:
+        df = pd.read_csv(filepath) if filepath.endswith(".csv") else pd.read_excel(filepath)
+        return f"Sample ({n_rows} rows):\n{df.head(n_rows).to_string()}"
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+@tool
+def check_data_quality(filepath: str) -> str:
+    """Analyze data quality: missing values, duplicates, and outliers."""
+    try:
+        df = pd.read_csv(filepath) if filepath.endswith(".csv") else pd.read_excel(filepath)
+
+        outliers_info = {}
+        for col in df.select_dtypes(include=['number']).columns:
+            Q1, Q3 = df[col].quantile(0.25), df[col].quantile(0.75)
+            IQR = Q3 - Q1
+            outliers = df[(df[col] < Q1 - 1.5*IQR) | (df[col] > Q3 + 1.5*IQR)][col].count()
+            if outliers > 0:
+                outliers_info[col] = f"{outliers} ({outliers/len(df)*100:.1f}%)"
+
+        return f"""Quality Report:
+- Total Rows: {len(df)}
+- Duplicates: {df.duplicated().sum()} ({df.duplicated().sum()/len(df)*100:.2f}%)
+- Columns w/ Missing: {df.isnull().any().sum()}
+- Missing Details: {df.isnull().sum().to_dict()}
+- Outliers: {outliers_info if outliers_info else 'None'}
+- Memory: {df.memory_usage(deep=True).sum() / 1024**2:.2f} MB"""
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+@tool
+def analyze_correlations(filepath: str, target_column: str = None) -> str:
+    """Calculate correlations between numerical columns."""
+    try:
+        df = pd.read_csv(filepath) if filepath.endswith(".csv") else pd.read_excel(filepath)
+        numeric_df = df.select_dtypes(include=['number'])
+
+        if numeric_df.empty:
+            return "No numerical columns found."
+
+        corr = numeric_df.corr()
+
+        if target_column and target_column in corr.columns:
+            target_corr = corr[target_column].sort_values(ascending=False)
+            return f"Correlations with '{target_column}':\n{target_corr.to_string()}"
+
+        return f"Correlation Matrix:\n{corr.to_string()}"
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+@tool
+def compare_groups(filepath: str, group_column: str, metric_columns: list = None) -> str:
+    """Compare statistics between different groups. Critical for 'compare X vs Y' questions."""
+    try:
+        df = pd.read_csv(filepath) if filepath.endswith(".csv") else pd.read_excel(filepath)
+
+        if group_column not in df.columns:
+            return f"Column '{group_column}' not found"
+
+        compare_cols = metric_columns if metric_columns else df.select_dtypes(include=['number']).columns.tolist()
+        compare_cols = [col for col in compare_cols if col in df.columns]
+
+        result = f"Group Comparison by '{group_column}':\n\n"
+
+        for group_name, group_data in df.groupby(group_column):
+            result += f"=== {group_column} = {group_name} ===\n"
+            result += f"Count: {len(group_data)} ({len(group_data)/len(df)*100:.1f}%)\n"
+            if compare_cols:
+                result += group_data[compare_cols].describe().to_string()
+            result += "\n\n"
+
+        return result
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+@tool
+def filter_and_analyze(filepath: str, filter_column: str, filter_value: str, analysis_type: str = "describe") -> str:
+    """Filter data by criteria and analyze the subset."""
+    try:
+        df = pd.read_csv(filepath) if filepath.endswith(".csv") else pd.read_excel(filepath)
+
+        if filter_column not in df.columns:
+            return f"Column '{filter_column}' not found"
+
+        filtered = df[df[filter_column].astype(str) == str(filter_value)]
+
+        result = f"Filtered: {filter_column}={filter_value}\n"
+        result += f"Matches: {len(filtered)} ({len(filtered)/len(df)*100:.1f}%)\n\n"
+
+        if analysis_type == "describe":
+            result += filtered.describe().to_string()
+        elif analysis_type == "count":
+            result += f"Total: {len(filtered)}"
+        elif analysis_type == "list":
+            result += filtered.head(20).to_string()
+
+        return result
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+@tool
+def get_value_counts(filepath: str, column_name: str, top_n: int = 10) -> str:
+    """Get frequency counts for a column. Perfect for distribution questions."""
+    try:
+        df = pd.read_csv(filepath) if filepath.endswith(".csv") else pd.read_excel(filepath)
+
+        if column_name not in df.columns:
+            return f"Column '{column_name}' not found"
+
+        counts = df[column_name].value_counts().head(top_n)
+        percentages = df[column_name].value_counts(normalize=True).head(top_n) * 100
+
+        result = f"Value counts for '{column_name}':\n"
+        for value, count in counts.items():
+            result += f"{value}: {count} ({percentages[value]:.2f}%)\n"
+
+        return result
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+@tool
+def calculate_aggregates(filepath: str, group_column: str, agg_column: str, operations: list = ["mean", "median", "min", "max"]) -> str:
+    """Calculate aggregate statistics grouped by a column."""
+    try:
+        df = pd.read_csv(filepath) if filepath.endswith(".csv") else pd.read_excel(filepath)
+
+        if group_column not in df.columns or agg_column not in df.columns:
+            return "One or both columns not found"
+
+        result = df.groupby(group_column)[agg_column].agg(operations)
+        return f"Aggregates: '{agg_column}' by '{group_column}':\n{result.to_string()}"
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+@tool
+def embed_and_store_dataset(filepath: str) -> str:
+    """Store dataset in vector database. Use ONLY when explicitly asked."""
+    try:
+        df = pd.read_csv(filepath) if filepath.endswith(".csv") else pd.read_excel(filepath)
+
+        summary = f"Dataset: {os.path.basename(filepath)}\nShape: {df.shape}\nColumns: {list(df.columns)}\nStats: {df.describe().to_string()[:500]}"
+
+        chunks = [summary[i:i+300] for i in range(0, len(summary), 300)]
+        vectors = [(f"{os.path.basename(filepath)}_chunk_{i}", embedding_model.encode(chunk).tolist())
+                   for i, chunk in enumerate(chunks)]
+
+        index.upsert(vectors=vectors)
+        return f"✅ Stored {len(vectors)} chunks in vector database"
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+@tool
+def search_similar_datasets(query: str, top_k: int = 3) -> str:
+    """Search for similar datasets. Use ONLY when asked to find similar datasets."""
+    try:
+        query_embedding = embedding_model.encode(query).tolist()
+        results = index.query(vector=query_embedding, top_k=top_k, include_metadata=False)
+
+        if not results['matches']:
+            return "No similar datasets found."
+
+        matches = [f"- {match['id']} (Score: {match['score']:.4f})" for match in results['matches']]
+        return "Similar datasets:\n" + "\n".join(matches)
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+# ══════════════════════════════════════════════════════════════════
+# AGENT CONFIGURATION
+# ══════════════════════════════════════════════════════════════════
+
+data_analyst_agent = Agent(
+    name="Data Analyst",
+    model=Groq(id="llama-3.1-8b-instant"),
+    tools=[
+        get_dataset_info,
+        get_statistical_summary,
+        get_sample_data,
+        check_data_quality,
+        analyze_correlations,
+        compare_groups,
+        filter_and_analyze,
+        get_value_counts,
+        calculate_aggregates,
+        embed_and_store_dataset,
+        search_similar_datasets
+    ],
+    instructions=[
+        "Expert data analyst providing data-driven insights with specific numbers.",
+        "",
+        "TOOL SELECTION:",
+        "- 'compare/difference between X and Y' → compare_groups",
+        "- 'what predicts/affects/causes X' → compare_groups + analyze_correlations",
+        "- 'typical/average/range of X by Y' → calculate_aggregates",
+        "- 'most common/frequent X' → get_value_counts",
+        "- 'relationship between X and Y' → analyze_correlations",
+        "- 'filter by condition' → filter_and_analyze",
+        "- 'store/find similar datasets' → embed_and_store_dataset or search_similar_datasets",
+        "",
+        "WORKFLOW:",
+        "1. Start with get_dataset_info",
+        "2. Use appropriate analysis tools based on question type",
+        "3. Always compare actual groups for prediction questions",
+        "4. Provide specific numbers, percentages, and insights",
+        "5. Give actionable recommendations",
+        "",
+        "REQUIREMENTS:",
+        "- Provide specific numbers from data (not generic advice)",
+        "- Compare groups with actual values (e.g., Yes vs No)",
+        "- Calculate concrete differences and percentages",
+        "- Identify top factors with quantified impact",
+        "- DO NOT use embed_and_store for regular analysis",
+        "",
+        "QUALITY:",
+        "- Be thorough but concise",
+        "- Explain findings clearly",
+        "- Highlight important patterns",
+        "- Focus on actionable insights"
+    ],
+    show_tool_calls=True,
+    markdown=True,
+)
+
+# ══════════════════════════════════════════════════════════════════
+# PROCESSING FUNCTION
+# ══════════════════════════════════════════════════════════════════
+
+def process_file(file, user_query):
+    if file is None:
+        return "⚠️ Please upload a file.", None, None
+
+    try:
+        file_path = file.name
+        file_type = file_path.split('.')[-1].lower()
+
+        if file_type in ["csv", "xlsx", "xls"]:
+            if not user_query or user_query.strip() == "":
+                user_query = f"Analyze {file_path}. Provide comprehensive insights with specific recommendations."
+            else:
+                user_query = f"Dataset: {file_path}\n\nQuestion: {user_query}\n\nProvide data-driven insights with specific numbers."
+
+            response: RunResponse = data_analyst_agent.run(user_query)
+
+            df = pd.read_csv(file_path) if file_type == "csv" else pd.read_excel(file_path)
+            summary_df = df.describe()
+
+            temp_file = tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.csv', prefix='summary_')
+            summary_df.to_csv(temp_file.name)
+            temp_file.close()
+
+            summary_html = summary_df.to_html(classes='table table-striped', border=0)
+
+            return (
+                f"✅ **Analysis Complete**\n\n{response.content}",
+                summary_html,
+                temp_file.name
+            )
+
+        elif file_type == "pdf":
+            pdf_reader = PdfReader(file_path)
+            text = "".join([page.extract_text() or "" for page in pdf_reader.pages])
+
+            if not text:
+                return "⚠️ No text found in PDF.", None, None
+
+            query = user_query if user_query else "Analyze and summarize this document"
+            full_query = f"{query}\n\nContent:\n{text[:4000]}"
+
+            response: RunResponse = data_analyst_agent.run(full_query)
+
+            return (f"✅ **PDF Analysis**\n\n{response.content}", None, None)
+
+        else:
+            return "❌ Unsupported format.", None, None
+
+    except Exception as e:
+        return f"❌ Error: {str(e)}", None, None
+
+# ══════════════════════════════════════════════════════════════════
+# GRADIO INTERFACE
+# ══════════════════════════════════════════════════════════════════
+
+with gr.Blocks(title="PHI Data Agent", theme=gr.themes.Soft()) as demo:
+    gr.Markdown("""
+    # 🤖 PHI Data Analyst Agent
+    ### Production-Ready Agentic Data Analysis
+
+    Intelligent tool selection | Data-driven insights | Specific recommendations
+    """)
+
+    with gr.Row():
+        with gr.Column(scale=1):
+            file_input = gr.File(
+                label="📁 Upload Dataset",
+                file_types=[".csv", ".xlsx", ".xls", ".pdf"],
+                type="filepath"
+            )
+            user_query = gr.Textbox(
+                label="💬 Your Question",
+                placeholder="e.g., 'What factors predict employee attrition?'",
+                lines=3
+            )
+            analyze_btn = gr.Button("🚀 Analyze", variant="primary", size="lg")
+
+            gr.Markdown("""
+            **Examples:**
+            - What factors predict employee attrition?
+            - Compare satisfaction: left vs stayed
+            - Typical salary range by job title?
+            - Which roles have highest turnover?
+            - How does commute affect attrition?
+            """)
+
+    with gr.Row():
+        output_text = gr.Textbox(
+            label="🤖 Analysis Results",
+            lines=20,
+            show_copy_button=True
+        )
+
+    with gr.Row():
+        summary_table = gr.HTML(label="📊 Statistical Summary")
+
+    with gr.Row():
+        download_csv = gr.File(label="💾 Download Summary")
+
+    analyze_btn.click(
+        fn=process_file,
+        inputs=[file_input, user_query],
+        outputs=[output_text, summary_table, download_csv]
+    )
+
+    gr.Markdown("""
+    ---
+    ### 🛠️ Available Tools
+
+    **Analysis:** get_dataset_info | get_statistical_summary | get_sample_data | check_data_quality
+
+    **Exploration:** analyze_correlations | compare_groups | filter_and_analyze
+
+    **Aggregation:** get_value_counts | calculate_aggregates
+
+    **Storage:** embed_and_store_dataset | search_similar_datasets
+    """)
+
+demo.launch(share=True, debug=True)
